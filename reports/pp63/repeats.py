@@ -61,15 +61,44 @@ def _server():
 SERVER = _server()
 
 
+# Each reference harness's tools that read a file, run a command or write a file (claude's Read and Bash, codex's
+# exec_command, hermes's read_file, terminal and execute_code, dsh's and pi's read and bash), and the cache's.
+KINDS = {
+    "read": "read", "read_file": "read",
+    "run": "run", "bash": "run", "exec_command": "run", "terminal": "run", "execute_code": "run",
+    "write": "write", "edit": "write", "write_file": "write",
+}
+
+
 def kind(name: str) -> str:
     """read, run, write or other, for a harness's own tool or the cache's."""
     base = name.rsplit("__", 1)[-1] if name.startswith("mcp__") else name
-    return {"read": "read", "run": "run", "bash": "run", "write": "write", "edit": "write"}.get(base.lower(), "other")
+    return KINDS.get(base.lower(), "other")
+
+
+def path_of(arguments: dict) -> str | None:
+    """A read's file, as each harness names the argument."""
+    found = arguments.get("path", arguments.get("file_path"))
+    return None if found is None else str(found)
+
+
+def command_of(arguments: dict) -> str | None:
+    """A run's command or code, as each harness names the argument."""
+    found = arguments.get("command", arguments.get("cmd", arguments.get("code")))
+    return None if found is None else str(found)
 
 
 def calls_of(folder: Path) -> tuple[list[dict], str | None]:
-    """The run's tool calls in the order the model made them, each {name, arguments, output}, and its workspace path."""
+    """The run's tool calls in the order the model made them, each {name, arguments, output}, and its workspace path.
+
+    A call's result is found by its tool_call_id wherever the transcript holds it, since some harnesses log a result
+    before the call it answers. A call with no result has output None."""
     entries = json.loads((folder / "transcript.json").read_text(encoding="utf-8"))["entries"]
+    results = {
+        entry["tool_call_id"]: entry["content"] if isinstance(entry["content"], str) else json.dumps(entry["content"], sort_keys=True)
+        for entry in entries
+        if entry["type"] == "tool_result" and entry.get("tool_call_id") is not None
+    }
     workspace = None
     calls: dict[str, dict] = {}
     for entry in entries:
@@ -83,10 +112,13 @@ def calls_of(folder: Path) -> tuple[list[dict], str | None]:
                     arguments = json.loads(arguments)
                 except json.JSONDecodeError:
                     arguments = {"text": arguments}
-            calls[entry["tool_call_id"]] = {"name": entry["content"]["name"], "arguments": arguments if isinstance(arguments, dict) else {"value": arguments}, "output": None}
-        elif entry["type"] == "tool_result" and entry.get("tool_call_id") in calls:
-            content = entry["content"]
-            calls[entry["tool_call_id"]]["output"] = content if isinstance(content, str) else json.dumps(content, sort_keys=True)
+            call_id = entry["tool_call_id"]
+            calls[call_id] = {
+                "name": entry["content"]["name"],
+                "arguments": arguments if isinstance(arguments, dict) else {"value": arguments},
+                "output": results.get(call_id),
+                "model_call": entry.get("model_call"),
+            }
     return list(calls.values()), workspace
 
 
@@ -94,13 +126,13 @@ def keys(name: str, arguments: dict, workspace: str | None) -> tuple[str, str, s
     """The call's exact key, its normalized key and the text its SimHash is taken over, as the server takes them."""
     exact = json.dumps([name, {k: v for k, v in arguments.items() if k != "fresh"}], sort_keys=True)
     what = kind(name)
-    if what == "read" and "path" in arguments:
-        path = os.path.normpath(os.path.join(workspace or "", str(arguments["path"])))
+    if what == "read" and path_of(arguments) is not None:
+        path = os.path.normpath(os.path.join(workspace or "", path_of(arguments)))
         start, count = SERVER.read_span(arguments)
         shown = os.path.relpath(path, workspace) if workspace and path.startswith(workspace) else path
         return exact, json.dumps([name, path, start, count]), f"read {shown} {start} {count}"
-    if what == "run" and "command" in arguments:
-        normal = SERVER.normal_command(str(arguments["command"]))
+    if what == "run" and command_of(arguments) is not None:
+        normal = SERVER.normal_command(command_of(arguments))
         return exact, json.dumps([name, normal]), f"run {normal}"
     text = json.dumps(arguments, sort_keys=True)
     return exact, json.dumps([name, text]), f"{name} {text}"
@@ -112,28 +144,31 @@ def classify(calls: list[dict], workspace: str | None) -> list[dict]:
     rows = []
     for call in calls:
         exact, key, text = keys(call["name"], call["arguments"], workspace)
+        known = call["output"] is not None
         output = call["output"] or ""
         served = kind(call["name"]) in ("read", "run") and call["name"].startswith("mcp__") and CACHED.fullmatch(output.strip()) is not None
         value = SERVER.simhash(text)
-        row = {"tool": call["name"], "native": not call["name"].startswith("mcp__"), "served": served, "chars": len(output)}
+        row = {"tool": call["name"], "native": not call["name"].startswith("mcp__"), "served": served, "chars": len(output), "model_call": call.get("model_call")}
         same_key = [other for other in seen if other["key"] == key]
         if same_key:
             earlier = same_key[-1]
-            writer = kind(call["name"]) == "write" or (kind(call["name"]) == "run" and WRITES.search(str(call["arguments"].get("command", ""))) is not None)
+            writer = kind(call["name"]) == "write" or (kind(call["name"]) == "run" and WRITES.search(command_of(call["arguments"]) or "") is not None)
             row.update(
                 bucket="exact" if any(other["exact"] == exact for other in same_key) else "normalized",
-                reducible=served or (output == earlier["output"] and not writer),
+                reducible=served or (known and earlier["known"] and output == earlier["output"] and not writer),
                 repeated_chars=len(earlier["output"]),
             )
-            effective = earlier["output"] if served else output
+            effective, effective_known = (earlier["output"], earlier["known"]) if served else (output, known)
         else:
             near = min(((bin(other["simhash"] ^ value).count("1"), -i) for i, other in enumerate(seen) if other["name"] == call["name"]), default=None)
             if near is not None and near[0] <= SERVER.NEAR_BITS:
-                row.update(bucket="near", bits=near[0], differs=output != seen[-near[1]]["output"])
+                other = seen[-near[1]]
+                # A pair with an output the transcript does not hold is left out of the shares (differs None).
+                row.update(bucket="near", bits=near[0], differs=output != other["output"] if known and other["known"] else None)
             else:
                 row["bucket"] = "first"
-            effective = output
-        seen.append({"name": call["name"], "key": key, "exact": exact, "simhash": value, "output": effective})
+            effective, effective_known = output, known
+        seen.append({"name": call["name"], "key": key, "exact": exact, "simhash": value, "output": effective, "known": effective_known})
         rows.append(row)
     return rows
 
@@ -184,7 +219,7 @@ def analyse(tasks: list[str], model: str, base: str, variant: str, grouped: dict
     earlier call's; every near call's of both harnesses; the variant's audits."""
     per: dict[tuple[str, str], list[dict]] = {}
     near_by: dict[tuple[str, str], list[tuple[int, bool]]] = {}
-    near: list[tuple[int, bool]] = []
+    near: list[tuple[int, bool | None]] = []
     audits = {"same": 0, "differs": 0, "skipped": 0, "missing": 0}
     logs = 0
     for task in tasks:
@@ -204,11 +239,17 @@ def analyse(tasks: list[str], model: str, base: str, variant: str, grouped: dict
     return {"per": per, "near": near, "near_by": near_by, "audits": audits, "logs": logs}
 
 
+def differ_share(pairs: list[tuple[int, bool | None]]) -> str:
+    """The percent of near pairs whose two outputs differ, over the pairs whose outputs the transcripts both hold."""
+    known = [d for _, d in pairs if d is not None]
+    return percent(sum(known), len(known))
+
+
 def mean_of(summaries: list[dict], key: str) -> float:
     return mean(s[key] for s in summaries) if summaries else 0.0
 
 
-def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
+def totals(runs: list[dict], near: list[tuple[int, bool | None]]) -> dict[str, str]:
     """Counts over the runs: calls, repeats (exact or normalized), legitimate and reducible ones, answers from the cache,
     near calls and the share of them whose output differs from the earlier call's."""
     return {
@@ -218,7 +259,7 @@ def totals(runs: list[dict], near: list[tuple[int, bool]]) -> dict[str, str]:
         "ReducibleTotal": str(sum(s["reducible"] for s in runs)),
         "ServedTotal": str(sum(s["served"] for s in runs)),
         "NearTotal": str(len(near)),
-        "NearDiffer": percent(sum(d for _, d in near), len(near)),
+        "NearDiffer": differ_share(near),
     }
 
 
@@ -277,7 +318,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
         f"\\newcommand{{\\RepAuditSkipped}}{{{audits['skipped'] + audits['missing']}}}",
         f"\\newcommand{{\\RepFalseServeRate}}{{{percent(audits['differs'], audited)}}}",
         f"\\newcommand{{\\RepNearPairs}}{{{len(near)}}}",
-        f"\\newcommand{{\\RepNearDiffer}}{{{percent(sum(d for _, d in near), len(near))}}}",
+        f"\\newcommand{{\\RepNearDiffer}}{{{differ_share(near)}}}",
     ]
     lines += older_versions([r for r in older if r["run"]["harness"] == variant and r["run"]["model"] == model])
     rows = []
@@ -297,7 +338,7 @@ def write(tasks: list[str], model: str, base: str, variant: str, grouped: dict, 
         *rows,
         "\\bottomrule\\end{tabular}\\end{center}",
     ]
-    curve = [f"{k} & {sum(b <= k for b, _ in near)} & {percent(sum(d for b, d in near if b <= k), sum(b <= k for b, _ in near))} \\\\" for k in THRESHOLDS]
+    curve = [f"{k} & {sum(b <= k for b, _ in near)} & {differ_share([(b, d) for b, d in near if b <= k])} \\\\" for k in THRESHOLDS]
     near_table = [
         "\\begin{center}\\small",
         "\\begin{tabular}{rrr}\\toprule",
@@ -363,3 +404,52 @@ def plot(tasks: list[str], base: str, variant: str, per: dict) -> None:
     panels[0].legend(fontsize=7, ncol=3, loc="lower left", bbox_to_anchor=(0.0, 1.12), frameon=False)
     fig.tight_layout(w_pad=1.0)
     fig.savefig(HERE / "repeats_plot.pdf", bbox_inches="tight")
+
+
+def census(tasks: list[str], pairs: list[tuple[str, str]], grouped: dict) -> None:
+    """census.tex: for each harness and model of pairs (the reference harnesses, with no cache), how often its runs repeat
+    a call, over all the tasks: per run, the tool calls, the exact or normalized repeats, the reducible ones and their
+    output's characters, the runs with any reducible repeat, the mean input tokens, and what a cache that answered every
+    reducible repeat with a pointer could at most have saved, as a share of input: each reducible output, at about 4
+    characters a token, once for every model call from the one after it to the run's last (e.g.
+    \\CensusClaudeGeminiThreeOneFlashLiteReducible); and \\CensusTable."""
+    lines, rows = [], []
+    for harness, model in pairs:
+        runs, inputs, bound = [], [], 0.0
+        for task in tasks:
+            for result in grouped[task, harness, model]:
+                found = classify(*calls_of(Path(result["_folder"])))
+                calls = result["efficiency"]["model_calls"]
+                summed = summary(found)
+                summed["reducible_chars"] = sum(r["chars"] for r in found if r.get("reducible"))
+                runs.append(summed)
+                inputs.append(result["efficiency"]["tokens"]["input"])
+                for r in found:
+                    if r.get("reducible") and r["model_call"] is not None:
+                        bound += r["chars"] / 4 * max(calls - r["model_call"], 0)
+        short = model.split("/")[-1]
+        values = {
+            "Runs": str(len(runs)),
+            "Calls": f"{mean_of(runs, 'calls'):.1f}",
+            "Repeats": f"{mean_of(runs, 'exact') + mean_of(runs, 'normalized'):.2f}",
+            "Reducible": f"{mean_of(runs, 'reducible'):.2f}",
+            "RunsReducible": str(sum(r["reducible"] > 0 for r in runs)),
+            "ReducibleChars": f"{mean_of(runs, 'reducible_chars'):,.0f}",
+            "Input": f"{mean(inputs):,.0f}" if inputs else "--",
+            "Bound": f"{100 * bound / sum(inputs):.2f}" if inputs and sum(inputs) else "--",
+        }
+        lines += [f"\\newcommand{{\\{macro('Census', harness, short, key)}}}{{{value}}}" for key, value in values.items()]
+        rows.append(
+            f"\\texttt{{{tex(harness)}}} & {tex(short)} & {values['Runs']} & {values['Calls']} & {values['Repeats']} & {values['Reducible']} & "
+            f"{values['RunsReducible']} & {values['ReducibleChars']} & {values['Input']} & {values['Bound']} \\\\"
+        )
+    table = [
+        "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{3.5pt}",
+        "\\begin{tabular}{llrrrrrrrr}\\toprule",
+        " & & & \\multicolumn{3}{c}{Per run} & Runs with a & Reducible & Input & Most a cache \\\\",
+        "Harness & Model & Runs & Tool calls & Repeats & Reducible & reducible one & chars per run & per run & could save (\\%) \\\\\\midrule",
+        *rows,
+        "\\bottomrule\\end{tabular}\\end{center}",
+    ]
+    lines.append("\\newcommand{\\CensusTable}{" + "\n".join(table) + "}")
+    (HERE / "census.tex").write_text("\n".join(lines) + "\n", encoding="utf-8")
