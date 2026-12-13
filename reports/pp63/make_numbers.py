@@ -39,7 +39,7 @@ DIGITS = "Zero One Two Three Four Five Six Seven Eight Nine".split()
 # Categorical colors in a fixed order, one per harness as listed (adjacent pairs pass the colorblind and
 # normal-vision separation checks on white); the tables carry every value the figures show.
 PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-NO_ANSWER = re.compile(r"no <answer>")
+NO_ANSWER = re.compile(r"\bno (?:<answer>|answer block)", re.IGNORECASE)
 
 
 @dataclass
@@ -123,7 +123,13 @@ def right(result: dict) -> bool:
 
 
 def why(result: dict) -> str:
-    return result["result"]["error"] if result["result"]["error"] is not None else result["result"]["check"]["reason"]
+    error = result["result"]["error"]
+    if error is None:
+        return result["result"]["check"]["reason"]
+    # The full 402 response contains account metadata; only the cause belongs in the report.
+    if "with 402:" in error and "openrouter_credits" in error:
+        return "OpenRouter HTTP 402: insufficient credit for the requested token limit (not graded)"
+    return error
 
 
 def stats(results: list[dict]) -> dict[str, float]:
@@ -257,7 +263,7 @@ def numbers(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]
     tasks = f"'tasks=[{listed(config.tasks)}]'"
     names = ["\\texttt{" + tex(model).replace("/", "/\\allowbreak ") + "}" for model in config.models]
     lines += [
-        f"\\newcommand{{\\SweepTaskZero}}{{./run.sh sweep {tasks} 'harnesses=[{listed(references)}]' 'models=[{listed(config.models)}]'}}",
+        f"\\newcommand{{\\SweepTaskZero}}{{./run.sh sweep {tasks} 'harnesses=[{listed(references)}]' 'models=[{listed(config.models)}]' repeats=1}}",
         f"\\newcommand{{\\ModelNames}}{{{' and '.join([', '.join(names[:-1]), names[-1]] if len(names) > 1 else names)}}}",
     ]
     if (config.variant, first) in comparisons(config):
@@ -335,7 +341,16 @@ def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]])
                 rows.append(
                     f"{tex(short(model))} & {tex(harness)} & {s['cached']:,.0f} & {s['input']:,.0f} & {s['output']:,.0f} & {s['calls']:.1f} & {s['right']}/{s['runs']} & {s['seconds']:.1f} \\\\"
                 )
-                failures += [f"{tex(short(model))}, {tex(harness)}, case {r['run']['case']}: {tex(why(r))}" for r in made if not right(r)]
+                details = []
+                for r in made:
+                    if not right(r):
+                        reason = tex(why(r))
+                        # Manifest diagnostics can contain two full CSV rows. Keep every byte of the hashes
+                        # visible, but allow line breaks within them and between fields.
+                        reason = re.sub(r"\b[0-9a-f]{64}\b", lambda m: r"\allowbreak{}".join(re.findall(".{8}", m[0])), reason)
+                        details.append(f"case {r['run']['case']}: " + reason.replace(",", r",\allowbreak{}"))
+                if details:
+                    failures.append(f"\\textit{{{tex(short(model))}, {tex(harness)}}}: " + "; ".join(details))
         parts += [
             f"\\paragraph{{{tex(task)}.}}",
             "\\begin{center}\\footnotesize\\setlength{\\tabcolsep}{4pt}",
@@ -343,7 +358,7 @@ def task0(config: ReportConfig, grouped: dict[tuple[str, str, str], list[dict]])
             "Model & Harness & Cached & Input (incl.\\ cached) & Output & Tool calls & Right & Latency (s) \\\\\\midrule",
             *rows,
             "\\bottomrule\\end{tabular}\\end{center}",
-            "\\noindent Failures: " + ("; ".join(failures) if failures else "none") + ".\n",
+            "{\\small\\raggedright\\noindent Failures: " + (".\\par\\noindent ".join(failures) if failures else "none") + ".\\par}\n",
         ]
     return "\n".join(parts)
 
